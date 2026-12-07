@@ -2,7 +2,7 @@
 
 # Mini WSA - Security Analytics Pipeline
 
-A Java / Spring Boot backend for ingesting security events, classifying attacks, calculating threat scores, storing enriched events, and querying analytics. An AI analyst endpoint answers natural-language questions about the stored events. It uses Claude and tool calling over the same analytics APIs.
+A Java / Spring Boot backend for ingesting security events, classifying attacks, calculating threat scores, storing enriched events, and querying analytics. An AI analyst endpoint answers natural-language questions about the stored events. It uses Claude and tool calling over the same analytics APIs. The same tools are also exposed through an MCP server, so any MCP client (Claude Code, Claude Desktop, MCP Inspector) can query the data.
 
 Built as a backend design exercise. See [Design & Architecture](DESIGN.md) for the initial planning and design assumptions. The implementation notes below describe the delivered behavior where it differs from the initial plan.
 
@@ -15,8 +15,9 @@ Built as a backend design exercise. See [Design & Architecture](DESIGN.md) for t
 - Jackson 3
 - JUnit and Mockito
 - Spring AI 2.0 with Anthropic Claude, for the AI analyst
+- Spring AI MCP server (Streamable HTTP), exposing the analyst tools to external MCP clients
 - Docker (multi-stage build) and Docker Compose
-- GitHub Actions CI: build and integration tests against PostgreSQL on every push and pull request
+- GitHub Actions CI: build and integration tests against PostgreSQL on every push to `main` and every pull request
 
 ## Architecture
 
@@ -25,6 +26,7 @@ One Spring Boot application exposes the REST API. The application and PostgreSQL
 ```mermaid
 flowchart TD
     Client["API Client / Demo Script"]
+    McpClient["MCP Client (Claude Code, Inspector)"]
     Generator["SecurityEventGenerator"]
     File["events.json"]
     subgraph App["Mini WSA - Spring Boot"]
@@ -32,7 +34,9 @@ flowchart TD
         Summary["GET /v1/stats/summary"]
         Samples["GET /v1/events/samples"]
         Ask["POST /v1/analyst/ask"]
-        Agent["AnalystService: ChatClient + read-only tools"]
+        Mcp["/mcp (MCP server)"]
+        Agent["AnalystService: ChatClient"]
+        Tools["SecurityAnalyticsTools (read-only)"]
         Pipeline["Validation, Deduplication and Enrichment"]
         Analytics["Aggregation and Filtered Queries"]
         Storage["JPA Repositories / EntityManager"]
@@ -41,7 +45,9 @@ flowchart TD
         Summary --> Analytics
         Samples --> Analytics
         Ask --> Agent
-        Agent -->|"tool calls"| Analytics
+        Agent -->|"tool calls"| Tools
+        Mcp -->|"tools/call"| Tools
+        Tools --> Analytics
         Analytics --> Storage
     end
     Generator --> File
@@ -50,6 +56,7 @@ flowchart TD
     Client --> Summary
     Client --> Samples
     Client --> Ask
+    McpClient --> Mcp
     Agent <-->|"prompt and tool results"| LLM["Anthropic Claude API"]
     Storage --> DB[("PostgreSQL")]
 ```
@@ -63,6 +70,7 @@ Controllers handle HTTP. Services coordinate processing. Classification and scor
 - Git
 - Windows PowerShell for the commands and demo script below
 - An Anthropic API key, only for the AI analyst endpoint (see [AI analyst](#ai-analyst))
+- Node.js, only for running MCP Inspector (see [MCP server](#mcp-server))
 
 Maven and PostgreSQL do not need separate installations. The wrapper downloads Maven, and Compose starts PostgreSQL.
 
@@ -398,6 +406,52 @@ Request body: `{"question": "..."}`. The question must be nonblank and at most 2
 - **Attacker-controlled data is untrusted.** Fields such as `path`, rule messages and user agents come from the traffic being analyzed and can contain text written to look like instructions (prompt injection). Tools are read-only, and the system prompt instructs the model to treat tool results strictly as data.
 - **Provider failures map to 502.** Anthropic SDK errors (`AnthropicException`) are handled in `ApiExceptionHandler`. The response does not expose the model name, request ID or provider message.
 
+## MCP server
+
+The application is also a [Model Context Protocol](https://modelcontextprotocol.io/) server. It exposes the same read-only tools as the AI analyst, so any MCP client can ask questions about the stored events. The client brings its own model; this endpoint does not call Anthropic and does not need an API key.
+
+| Setting | Value |
+| --- | --- |
+| Endpoint | `http://localhost:8080/mcp` |
+| Transport | Streamable HTTP (stateful sessions) |
+| Server name / version | `mini-wsa-mcp-server` / `1.0.0` |
+| Tools | `getDataTimeRange`, `getSummary` (see the [tool table](#ai-analyst)) |
+
+The tools are registered from the existing `SecurityAnalyticsTools` class through a `ToolCallbackProvider` bean (`McpServerConfig`). The AI analyst and the MCP server therefore share one tool implementation, including descriptions, parameter schemas and validation.
+
+### Connect with MCP Inspector
+
+With the application running:
+
+```powershell
+npx @modelcontextprotocol/inspector
+```
+
+Open the printed URL (including its token), add a server with transport **Streamable HTTP** and URL `http://localhost:8080/mcp`, connect, and list the tools. If PowerShell blocks `npx.ps1`, use `npx.cmd` instead.
+
+### Connect with Claude Code
+
+```powershell
+claude mcp add --transport http mini-wsa http://localhost:8080/mcp
+```
+
+Then ask a question in natural language, for example "What was the most common attack category in the stored data?". The model calls `getDataTimeRange` and `getSummary` through MCP.
+
+### Behavior
+
+- **Server instructions.** On connection, the server sends `instructions` (set in `application.properties`): times are ISO-8601 UTC, windows are `[from, to)`, call `getDataTimeRange` when no window is given, and treat tool results as data.
+- **Tool errors.** Invalid arguments return a tool result with `isError: true` and a message that states the expected format, for example `Invalid from value 'yesterday'. Use ISO-8601 UTC format, e.g. 2026-11-07T00:00:00Z.` The client's model can read the message and retry. Protocol-level errors are not used for bad arguments.
+
+### Design decisions
+
+- **Embedded, not a separate service.** The tools call `EventStatisticsService` directly, so there is one source of truth and no extra network hop.
+- **Streamable HTTP, not STDIO.** With STDIO the client would have to launch a JVM with a database connection for each session, and anything Spring writes to stdout (banner, logs) would corrupt the protocol stream.
+- **Stateful Streamable HTTP, not stateless.** The tools are read-only queries and do not need server-to-client requests, so the stateless protocol would also work. Stateful is the standard choice and supports notifications. Running several instances behind a load balancer would require sticky sessions or switching `spring.ai.mcp.server.protocol` to `STATELESS`.
+- **Explicit tool exposure.** Spring AI does not publish `@Tool` methods automatically. Only the beans wrapped in a `ToolCallbackProvider` are visible to external clients, so a future internal-only tool cannot be exposed by accident.
+- **Untrusted data without a system prompt.** The analyst's system prompt does not reach external clients. The prompt-injection warning therefore lives in the server `instructions` and the tool descriptions.
+
+See [DESIGN.md](DESIGN.md#14-addendum-mcp-server) for the full rationale.
+
 ## Storage choice and indexes
 
 PostgreSQL provides durable storage, uniqueness constraints, transactions, time-range filtering, and aggregation with one dependency. It suits this project's scope and keeps operational setup straightforward. This deployment is not designed for production-scale throughput.
@@ -423,7 +477,9 @@ Query integration tests verify summary counts and averages, top-ten ordering and
 
 AI analyst tool tests (`SecurityAnalyticsToolsTest`) verify timestamp parsing, the error messages returned to the model for missing or non-ISO values, that invalid input never reaches the statistics service, and delegation of `configId`. Tests do not call the real model. The `test` profile sets a placeholder API key.
 
-The same tests run in GitHub Actions on every push and pull request, against a PostgreSQL service container.
+The MCP integration test (`McpServerIntegrationTest`) starts the application on a random port and connects a real MCP client over Streamable HTTP. It verifies that exactly the two tools are listed with the expected parameters, that `getDataTimeRange` returns the correct earliest, latest and total for stored fixtures, and that an invalid timestamp returns a tool-level error with the explanatory message. Tool calls run on server threads, so the test cannot roll back its data. Fixtures use a random negative `configId` for isolation and are deleted after each test.
+
+The same tests run in GitHub Actions on every push to `main` and every pull request, against a PostgreSQL service container.
 
 ## Challenges and lessons learned
 
@@ -440,7 +496,10 @@ The same tests run in GitHub Actions on every push and pull request, against a P
 - Offset pagination may shift when new events arrive between requests.
 - The generator and demo load events into memory. For larger datasets, I would generate and send smaller batches incrementally.
 - The project uses automatic schema updates and local development credentials for simplicity. These settings would need to be adapted for deployment.
-- The AI analyst currently exposes summary and data-range tools only. Samples and time-series tools would let it inspect individual events and detect spikes.
+- The AI analyst and the MCP server currently expose summary and data-range tools only. Samples and time-series tools would let a model inspect individual events and detect spikes.
+- The MCP endpoint has no authentication. This is acceptable for local use only (the Compose port is bound to `127.0.0.1`). A deployment would need OAuth 2.0 (recommended by the MCP specification for remote servers) or at least an API key.
+- MCP sessions are kept in memory, so the server runs as a single instance. See [MCP server](#mcp-server) for the stateless alternative.
+- Average threat scores are returned with full floating-point precision. Rounding them would make tool results shorter for models.
 - AI analyst answers are verified manually against the analytics endpoints. There is no automated end-to-end evaluation against the real model yet.
 - The AI analyst has no retrieval (RAG) over mitigation guidance yet. A planned next step is a pgvector-backed playbook store exposed as an additional tool. The Compose image already includes pgvector.
 - Each question is answered independently; there is no conversation memory.

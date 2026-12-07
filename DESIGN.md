@@ -344,3 +344,66 @@ ASK(question):
 - Samples and time-series tools, so the agent can inspect individual events and detect spikes.
 - Retrieval (RAG) over mitigation playbooks stored in pgvector, exposed as another tool.
 - Automated evaluation: fixed questions with expected facts, checked against the analytics endpoints.
+## 14. Addendum: MCP server
+
+This section was added after the AI analyst. The implemented behavior is documented in the README ([MCP server](README.md#mcp-server)).
+
+### Goal
+
+Let any MCP client (Claude Code, Claude Desktop, IDE agents, other teams' agents) query the stored events with the same tools the AI analyst uses, without writing a separate integration for each client.
+
+The AI analyst and the MCP server work in opposite directions. In the analyst, this application is the client: it sends the question to Claude and runs the tools Claude asks for. In the MCP server, this application is the server: an external client with its own model discovers the tools and calls them.
+
+### Approach
+
+```mermaid
+flowchart LR
+    McpClient["MCP Client + its own model"] -->|"Streamable HTTP /mcp"| Server["Spring AI MCP server"]
+    Ask["POST /v1/analyst/ask"] --> Agent["AnalystService (ChatClient)"]
+    Server -->|"tools/call"| Tools["SecurityAnalyticsTools"]
+    Agent -->|"tool calls"| Tools
+    Tools --> Stats["EventStatisticsService"]
+    Stats --> DB[("PostgreSQL")]
+```
+
+```text
+CLIENT SESSION:
+    initialize      -> server returns name, version, capabilities and instructions
+    tools/list      -> server returns getDataTimeRange and getSummary with JSON schemas
+    tools/call(...) -> validate and parse arguments
+                       IF invalid: return a tool result with isError = true and the expected format
+                       ELSE: run the existing analytics query and return its JSON result
+```
+
+Implementation consists of one starter dependency (`spring-ai-starter-mcp-server-webmvc`), server properties, and one `ToolCallbackProvider` bean that wraps the existing `SecurityAnalyticsTools`.
+
+### Decisions
+
+| Decision | Alternatives considered | Reason |
+| --- | --- | --- |
+| Embed the server in the application | Separate MCP service calling the REST API | One source of truth, no extra network hop, one deployment. A separate service only helps when the owning codebase cannot be changed. |
+| Streamable HTTP transport | STDIO; SSE | STDIO requires the client to start a JVM with a database connection, and stdout logging corrupts the protocol. SSE is deprecated since Spring AI 2.0. |
+| Stateful protocol (`STREAMABLE`) | `STATELESS` | Both fit read-only tools that never call back into the client. Stateful is the default and supports notifications. Stateless remains a one-property change if horizontal scaling is needed. |
+| WebMVC starter, `SYNC` server type | WebFlux, `ASYNC` | The application is servlet-based and JPA is blocking; a reactive server would add complexity without benefit. |
+| `ToolCallbackProvider` over existing `@Tool` methods | `@McpTool` annotations; low-level tool specifications | One tool implementation serves both the analyst and MCP, with shared descriptions and validation. Exposure is explicit: only wrapped beans are published. |
+
+- **Self-correcting errors carry over.** The tools throw `IllegalArgumentException` with a descriptive message. Spring AI turns it into a tool result with `isError: true`, so external models can retry with a valid format, as the analyst's model does.
+- **Prompt-injection defense moves to the server.** The analyst's system prompt is not sent to external clients, and the server cannot control their models. The warning that tool results contain attacker-controlled fields is therefore part of the server `instructions` and the tool descriptions. The tools remain read-only, which limits the impact of a successful injection.
+- **No authentication in this version.** The endpoint is intended for local use (bound to `127.0.0.1` in Compose). A remote deployment would need OAuth 2.0, as recommended by the MCP specification, or an API-key filter as a minimum.
+
+### Verification
+
+`McpServerIntegrationTest` runs the application on a random port and uses the MCP Java SDK client over Streamable HTTP:
+
+- `tools/list` returns exactly `getSummary` and `getDataTimeRange`, and `getSummary` has the parameters `configId`, `from` and `to`.
+- `getDataTimeRange` returns the expected earliest, latest and total for fixtures saved out of time order. The JSON result is parsed into `DataTimeRange`, which also verifies the result contract.
+- An invalid `from` returns a tool-level error with the explanatory message, not a protocol error.
+
+Tool calls run on server threads, so `@Transactional` rollback does not apply. Fixtures are committed with a random negative `configId` and deleted in `@AfterEach`, even if closing the client fails.
+
+### Next steps
+
+- Expose samples and time-series tools.
+- Add authentication (API key, then OAuth 2.0).
+- Round average scores in tool results to reduce noise and tokens for models.
+- Evaluate MCP-specific metadata (titles, read-only hints) if clients start relying on it.
