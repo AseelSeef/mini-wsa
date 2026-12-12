@@ -21,6 +21,7 @@ import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.model.tool.ToolCallingChatOptions;
 
+import com.aseel.mini_wsa.service.EventSamplesService;
 import com.aseel.mini_wsa.service.EventStatisticsService;
 
 /**
@@ -48,7 +49,7 @@ class AnalystServiceTest {
 
     private final AnalystService service = new AnalystService(
             ChatClient.builder(fakeModel),
-            new SecurityAnalyticsTools(mock(EventStatisticsService.class)));
+            new SecurityAnalyticsTools(mock(EventStatisticsService.class), mock(EventSamplesService.class)));
 
     @Test
     void returnsModelAnswerAndSendsQuestionAsUserMessage() {
@@ -93,6 +94,6 @@ class AnalystServiceTest {
                 .map(callback -> callback.getToolDefinition().name())
                 .collect(Collectors.toSet());
 
-        assertEquals(Set.of("getSummary", "getDataTimeRange"), toolNames);
+        assertEquals(Set.of("getSummary", "getDataTimeRange", "getSamples", "getTimeSeries"), toolNames);
     }
 }
