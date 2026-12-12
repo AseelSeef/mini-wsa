@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -90,16 +91,30 @@ class McpServerIntegrationTest {
     }
 
     @Test
-    void listsBothTools() {
-        List<Tool> tools = client.listTools().tools();
+    void listsAllToolsWithExpectedSchemas() {
+        Map<String, Tool> tools = client.listTools().tools().stream()
+                .collect(Collectors.toMap(Tool::name, t -> t));
+        assertEquals(Set.of("getSummary", "getDataTimeRange", "getSamples", "getTimeSeries"), tools.keySet());
 
-        Set<String> names = tools.stream().map(Tool::name).collect(Collectors.toSet());
-        assertEquals(Set.of("getSummary", "getDataTimeRange"), names);
+        assertEquals(Set.of("configId", "from", "to"), properties(tools.get("getSummary")).keySet());
 
-        Tool summary = tools.stream().filter(t -> t.name().equals("getSummary")).findFirst().orElseThrow();
         @SuppressWarnings("unchecked")
-        Map<String, Object> properties = (Map<String, Object>) summary.inputSchema().get("properties");
-        assertEquals(Set.of("configId", "from", "to"), properties.keySet());
+        Map<String, Object> category = (Map<String, Object>) properties(tools.get("getSamples")).get("category");
+        Set<String> allCategories = Arrays.stream(AttackCategory.values()).map(Enum::name).collect(Collectors.toSet());
+        assertEquals(allCategories, Set.copyOf((List<?>) category.get("enum")));
+        assertTrue(required(tools.get("getSamples")).isEmpty());
+
+        assertEquals(Set.of("from", "to", "interval"), required(tools.get("getTimeSeries")));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> properties(Tool tool) {
+        return (Map<String, Object>) tool.inputSchema().get("properties");
+    }
+
+    private Set<Object> required(Tool tool) {
+        Object required = tool.inputSchema().get("required");
+        return required == null ? Set.of() : Set.copyOf((List<?>) required);
     }
 
     @Test
