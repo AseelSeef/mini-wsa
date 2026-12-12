@@ -359,6 +359,8 @@ Answers natural-language questions about stored events, for example "What was th
 | --- | --- | --- |
 | `getDataTimeRange(configId?)` | earliest/latest event timestamps and count | Lets the model find which period contains data before querying it |
 | `getSummary(configId?, from, to)` | `EventStatisticsService.summary` (same as `GET /v1/stats/summary`) | Totals, per-category and per-action stats, top attackers and paths |
+| `getTimeSeries(configId?, from, to, interval)` | `EventStatisticsService.timeseries` (same as `GET /v1/stats/timeseries`) | Event counts per `1m`, `5m` or `1h` bucket, to find spikes and when an attack started or stopped |
+| `getSamples(configId?, from?, to?, category?, action?, limit?, offset?)` | `EventSamplesService.samples` (same as `GET /v1/events/samples`) | Individual events, newest first, to inspect what an attacker actually sent |
 
 The model chooses which tools to call and in what order, then writes the answer from the tool results.
 
@@ -403,7 +405,8 @@ Request body: `{"question": "..."}`. The question must be nonblank and at most 2
 - **Numbers come from the database, not the model.** Every count, average, IP and path is computed by PostgreSQL through the existing analytics services. The system prompt forbids inventing values and tells the model to say when the data is insufficient.
 - **Orientation before querying.** The model has no knowledge of when data exists. `getDataTimeRange` lets it find the populated period, and the system prompt includes the current UTC time. A question such as "What happened in the last hour?" over old demo data returns an explanation that there are no recent events and when the stored events are, instead of reporting a quiet hour.
 - **Errors are returned to the model.** Tools parse timestamps themselves. Invalid or missing values raise an exception whose message states what was wrong and the expected format (ISO-8601 UTC). Spring AI returns the message to the model as the tool result, so the model can correct the call.
-- **Attacker-controlled data is untrusted.** Fields such as `path`, rule messages and user agents come from the traffic being analyzed and can contain text written to look like instructions (prompt injection). Tools are read-only, and the system prompt instructs the model to treat tool results strictly as data.
+- **Bounded tool results.** Tool results go into the model's context, so the tools set tighter limits than the REST API. `getSamples` returns 10 events by default and at most 20 (larger requests are reduced to 20; the response shows the page size used and the total). `getTimeSeries` rejects a window that would produce more than 500 buckets, counted the same way PostgreSQL aligns them, and the error tells the model to use a larger interval or a shorter window. The REST endpoints keep their own limits.
+- **Attacker-controlled data is untrusted.** Fields such as `path`, rule messages and user agents come from the traffic being analyzed and can contain text written to look like instructions (prompt injection). `getSamples` returns these fields verbatim, so its description repeats the warning. Tools are read-only, and the system prompt instructs the model to treat tool results strictly as data.
 - **Provider failures map to 502.** Anthropic SDK errors (`AnthropicException`) are handled in `ApiExceptionHandler`. The response does not expose the model name, request ID or provider message.
 
 ## MCP server
@@ -415,7 +418,7 @@ The application is also a [Model Context Protocol](https://modelcontextprotocol.
 | Endpoint | `http://localhost:8080/mcp` |
 | Transport | Streamable HTTP (stateful sessions) |
 | Server name / version | `mini-wsa-mcp-server` / `1.0.0` |
-| Tools | `getDataTimeRange`, `getSummary` (see the [tool table](#ai-analyst)) |
+| Tools | `getDataTimeRange`, `getSummary`, `getTimeSeries`, `getSamples` (see the [tool table](#ai-analyst)) |
 
 The tools are registered from the existing `SecurityAnalyticsTools` class through a `ToolCallbackProvider` bean (`McpServerConfig`). The AI analyst and the MCP server therefore share one tool implementation, including descriptions, parameter schemas and validation.
 
@@ -475,9 +478,9 @@ Automated tests cover all seven classification mappings, threat-scoring boundari
 
 Query integration tests verify summary counts and averages, top-ten ordering and tie-breaking, sample filters, time boundaries, pagination, and totals before pagination.
 
-AI analyst tool tests (`SecurityAnalyticsToolsTest`) verify timestamp parsing, the error messages returned to the model for missing or non-ISO values, that invalid input never reaches the statistics service, and delegation of `configId`. Tests do not call the real model. The `test` profile sets a placeholder API key.
+AI analyst tool tests (`SecurityAnalyticsToolsTest`) verify timestamp parsing, the error messages returned to the model for missing or non-ISO values, that invalid input never reaches the services, and delegation of filters. They also cover the `getSamples` defaults and page-size clamping, and the `getTimeSeries` bucket limit at its exact boundaries, including a window whose length is allowed but which touches one bucket too many because of clock alignment. Tests do not call the real model. The `test` profile sets a placeholder API key.
 
-The MCP integration test (`McpServerIntegrationTest`) starts the application on a random port and connects a real MCP client over Streamable HTTP. It verifies that exactly the two tools are listed with the expected parameters, that `getDataTimeRange` returns the correct earliest, latest and total for stored fixtures, and that an invalid timestamp returns a tool-level error with the explanatory message. Tool calls run on server threads, so the test cannot roll back its data. Fixtures use a random negative `configId` for isolation and are deleted after each test.
+The MCP integration test (`McpServerIntegrationTest`) starts the application on a random port and connects a real MCP client over Streamable HTTP. It verifies that exactly the four tools are listed, that `getSamples` exposes every attack category as an enum and has no required parameters, that `getTimeSeries` requires `from`, `to` and `interval`, that `getDataTimeRange` returns the correct earliest, latest and total for stored fixtures, and that an invalid timestamp returns a tool-level error with the explanatory message. Tool calls run on server threads, so the test cannot roll back its data. Fixtures use a random negative `configId` for isolation and are deleted after each test.
 
 The same tests run in GitHub Actions on every push to `main` and every pull request, against a PostgreSQL service container.
 
@@ -496,7 +499,6 @@ The same tests run in GitHub Actions on every push to `main` and every pull requ
 - Offset pagination may shift when new events arrive between requests.
 - The generator and demo load events into memory. For larger datasets, I would generate and send smaller batches incrementally.
 - The project uses automatic schema updates and local development credentials for simplicity. These settings would need to be adapted for deployment.
-- The AI analyst and the MCP server currently expose summary and data-range tools only. Samples and time-series tools would let a model inspect individual events and detect spikes.
 - The MCP endpoint has no authentication. This is acceptable for local use only (the Compose port is bound to `127.0.0.1`). A deployment would need OAuth 2.0 (recommended by the MCP specification for remote servers) or at least an API key.
 - MCP sessions are kept in memory, so the server runs as a single instance. See [MCP server](#mcp-server) for the stateless alternative.
 - Average threat scores are returned with full floating-point precision. Rounding them would make tool results shorter for models.

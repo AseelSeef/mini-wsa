@@ -336,12 +336,12 @@ ASK(question):
 - **Numbers come only from tools.** Aggregation stays in PostgreSQL. The system prompt forbids invented values and requires saying when data is insufficient.
 - **Orientation tool.** The model cannot know when data exists, so `getDataTimeRange` comes before range queries. Without it, a question about "the last hour" over historical data would wrongly report no activity.
 - **Self-correcting errors.** Tool arguments are strings parsed by the tool. Errors explain the expected format and are returned to the model instead of failing the request.
-- **Untrusted input.** Event fields such as `path` and user agent are attacker-controlled and can carry prompt-injection text. Tools are read-only, and tool results are declared to be data only.
+- **Bounded results.** Tool output lands in the model's context, so tools are stricter than the REST API: `getSamples` returns at most 20 events (10 by default), and `getTimeSeries` rejects windows over 500 buckets with advice to use a larger interval. Bucket counting uses the same epoch alignment as PostgreSQL's `date_bin`, so the limit matches the buckets the query would produce.
+- **Untrusted input.** Event fields such as `path` and user agent are attacker-controlled and can carry prompt-injection text. `getSamples` returns them verbatim and repeats the warning in its description. Tools are read-only, and tool results are declared to be data only.
 - **Failure isolation.** Provider failures return 502 with a generic message; the rest of the API does not depend on the AI provider.
 
 ### Next steps
 
-- Samples and time-series tools, so the agent can inspect individual events and detect spikes.
 - Retrieval (RAG) over mitigation playbooks stored in pgvector, exposed as another tool.
 - Automated evaluation: fixed questions with expected facts, checked against the analytics endpoints.
 ## 14. Addendum: MCP server
@@ -369,7 +369,7 @@ flowchart LR
 ```text
 CLIENT SESSION:
     initialize      -> server returns name, version, capabilities and instructions
-    tools/list      -> server returns getDataTimeRange and getSummary with JSON schemas
+    tools/list      -> server returns the four tools with JSON schemas
     tools/call(...) -> validate and parse arguments
                        IF invalid: return a tool result with isError = true and the expected format
                        ELSE: run the existing analytics query and return its JSON result
@@ -395,7 +395,7 @@ Implementation consists of one starter dependency (`spring-ai-starter-mcp-server
 
 `McpServerIntegrationTest` runs the application on a random port and uses the MCP Java SDK client over Streamable HTTP:
 
-- `tools/list` returns exactly `getSummary` and `getDataTimeRange`, and `getSummary` has the parameters `configId`, `from` and `to`.
+- `tools/list` returns exactly `getSummary`, `getDataTimeRange`, `getTimeSeries` and `getSamples`. The schemas are checked too: `getSummary` has `configId`, `from` and `to`; `getSamples` lists every attack category as an enum and requires nothing; `getTimeSeries` requires `from`, `to` and `interval`.
 - `getDataTimeRange` returns the expected earliest, latest and total for fixtures saved out of time order. The JSON result is parsed into `DataTimeRange`, which also verifies the result contract.
 - An invalid `from` returns a tool-level error with the explanatory message, not a protocol error.
 
@@ -403,7 +403,6 @@ Tool calls run on server threads, so `@Transactional` rollback does not apply. F
 
 ### Next steps
 
-- Expose samples and time-series tools.
 - Add authentication (API key, then OAuth 2.0).
 - Round average scores in tool results to reduce noise and tokens for models.
 - Evaluate MCP-specific metadata (titles, read-only hints) if clients start relying on it.
