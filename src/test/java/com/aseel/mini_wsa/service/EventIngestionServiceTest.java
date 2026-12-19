@@ -3,6 +3,7 @@ package com.aseel.mini_wsa.service;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
 
@@ -70,9 +71,15 @@ public class EventIngestionServiceTest {
         Validator validator = jakarta.validation.Validation.buildDefaultValidatorFactory().getValidator();
         
         SecurityEventRepository repository =Mockito.mock(SecurityEventRepository.class);
-        EventInsertRepository eventInsertRepository = Mockito.mock(EventInsertRepository.class);
+        ScoredEventWriter scoredEventWriter = Mockito.mock(ScoredEventWriter.class);
 
-        EventIngestionService eventIngestionService = new EventIngestionService(objectMapper, new EventValidationService(validator),repository,new EventEnrichmentService(),new SecurityEventMapper(), eventInsertRepository);
+        doAnswer(invocation -> {
+            SecurityEventEntity entity = invocation.getArgument(1);
+            entity.setThreatScore(50);
+            return null;
+        }).when(scoredEventWriter).insertWithThreatScore(any(), any());
+        
+        EventIngestionService eventIngestionService = new EventIngestionService(objectMapper, new EventValidationService(validator),repository,new EventEnrichmentService(),new SecurityEventMapper(), scoredEventWriter);
         IngestionResponse response = eventIngestionService.ingest(inputs);
         assertEquals(1, response.getRejected());
         assertEquals(1, response.getCreated());
@@ -118,15 +125,15 @@ public class EventIngestionServiceTest {
         // Second lookup: another request has inserted it in the meantime.
         when(repository.findById(eventId)).thenReturn(Optional.empty(), Optional.of(storedEntity));
 
-        EventInsertRepository eventInsertRepository = Mockito.mock(EventInsertRepository.class);
+        ScoredEventWriter scoredEventWriter = Mockito.mock(ScoredEventWriter.class);
 
         // Simulate losing the insert race: the same ID was inserted by another request.
-        doThrow(new DataIntegrityViolationException("Duplicate event ID")).when(eventInsertRepository)
-                .insert(any(SecurityEventEntity.class));
+        doThrow(new DataIntegrityViolationException("Duplicate event ID")).when(scoredEventWriter)
+                .insertWithThreatScore(any(), any());;
 
         EventIngestionService eventIngestionService = new EventIngestionService(objectMapper,
                 new EventValidationService(validator), repository, new EventEnrichmentService(),
-                new SecurityEventMapper(), eventInsertRepository);
+                new SecurityEventMapper(), scoredEventWriter);
         IngestionResponse response = eventIngestionService.ingest(event);
 
         assertEquals(0, response.getCreated());
