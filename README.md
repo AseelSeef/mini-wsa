@@ -262,6 +262,8 @@ Item statuses are JSON fields; the request has one actual HTTP status. Partial a
 
 The repeat-offender interval is inclusive at both ends: `[timestamp - 10 minutes, timestamp]`. Counting spans configurations. The current event is conceptually included, so the sixth event qualifies. Duplicate submissions do not increase counts. Previously stored scores are not retroactively recalculated for late arrivals.
 
+Counting, scoring and inserting run in one transaction that first takes a PostgreSQL transaction-level advisory lock keyed by the client IP (`pg_advisory_xact_lock`). Concurrent requests from the same IP are therefore scored one after another, each seeing the events committed before it, while requests from different IPs still run in parallel. The lock is held in the database, so it also works across several application instances, and it is released automatically on commit or rollback.
+
 #### Duplicate handling
 
 `eventId` is globally unique. First write wins; a valid resubmission returns the original event without recalculating enrichment. Changed payloads using the same ID are not compared in this version.
@@ -478,6 +480,8 @@ Automated tests cover all seven classification mappings, threat-scoring boundari
 
 Query integration tests verify summary counts and averages, top-ten ordering and tie-breaking, sample filters, time boundaries, pagination, and totals before pagination.
 
+A concurrency test (`RepeatOffenderConcurrencyTest`) releases eight threads at once, each ingesting an event from the same IP with the same timestamp. Scored one after another, the events see 0 to 7 earlier events, so exactly three receive the repeat-offender bonus. Before the per-IP lock, all eight read the same stale count and none received it.
+
 AI analyst tool tests (`SecurityAnalyticsToolsTest`) verify timestamp parsing, the error messages returned to the model for missing or non-ISO values, that invalid input never reaches the services, and delegation of filters. They also cover the `getSamples` defaults and page-size clamping, and the `getTimeSeries` bucket limit at its exact boundaries, including a window whose length is allowed but which touches one bucket too many because of clock alignment. Tests do not call the real model. The `test` profile sets a placeholder API key.
 
 The MCP integration test (`McpServerIntegrationTest`) starts the application on a random port and connects a real MCP client over Streamable HTTP. It verifies that exactly the four tools are listed, that `getSamples` exposes every attack category as an enum and has no required parameters, that `getTimeSeries` requires `from`, `to` and `interval`, that `getDataTimeRange` returns the correct earliest, latest and total for stored fixtures, and that an invalid timestamp returns a tool-level error with the explanatory message. Tool calls run on server threads, so the test cannot roll back its data. Fixtures use a random negative `configId` for isolation and are deleted after each test.
@@ -488,11 +492,11 @@ The same tests run in GitHub Actions on every push to `main` and every pull requ
 
 - Supporting partial batch success required converting and validating each event separately. This allows valid events to be stored even when another event contains an invalid enum or a missing required field.
 - Checking whether an event exists before saving does not prevent concurrent requests from using the same ID. Insert-only persistence and the database primary key prevent overwriting an existing event.
+- Concurrent events from the same IP were scored against the same stale count. A test that ingested eight such events in parallel expected three bonuses and got none. Holding a per-IP advisory lock across counting and inserting fixed it. The transactional method lives in its own bean (`ScoredEventWriter`), because Spring applies `@Transactional` through a proxy that a call from within the same class would bypass.
 - An integration test revealed a timestamp precision difference between Java and PostgreSQL. Truncating server-generated receivedAt to microseconds keeps the initial and duplicate responses consistent.
 
 ## Limitations and next improvements
 
-- Concurrent events from the same IP may receive a score based on the same previous event count. Strict scoring under concurrency would require additional coordination.
 - Incoming timestamps with nanosecond precision may be rounded when stored. I would make timestamp precision consistent throughout the ingestion flow.
 - The API does not currently limit batch size. I would add a configurable maximum to control memory usage and request processing time.
 - If a database failure interrupts a batch, earlier events may already be stored. Clients can retry the batch; stored event IDs are returned without being inserted again.

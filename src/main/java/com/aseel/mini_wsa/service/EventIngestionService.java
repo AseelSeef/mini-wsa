@@ -16,7 +16,6 @@ import com.aseel.mini_wsa.entity.SecurityEventEntity;
 import com.aseel.mini_wsa.exception.InvalidIngestionRequestException;
 import com.aseel.mini_wsa.mapper.SecurityEventMapper;
 import com.aseel.mini_wsa.model.SecurityEvent;
-import com.aseel.mini_wsa.repository.EventInsertRepository;
 import com.aseel.mini_wsa.repository.SecurityEventRepository;
 
 import tools.jackson.databind.JsonNode;
@@ -30,19 +29,19 @@ public class EventIngestionService {
     private final SecurityEventRepository securityEventRepository;
     private final EventEnrichmentService eventEnrichmentService;
     private final SecurityEventMapper securityEventMapper;
-    private final EventInsertRepository eventInsertRepository;
+    private final ScoredEventWriter scoredEventWriter;
 
    
 
     public EventIngestionService(ObjectMapper objectMapper, EventValidationService eventValidationService,
             SecurityEventRepository securityEventRepository, EventEnrichmentService eventEnrichmentService,
-            SecurityEventMapper securityEventMapper, EventInsertRepository eventInsertRepository) {
+            SecurityEventMapper securityEventMapper, ScoredEventWriter scoredEventWriter) {
         this.objectMapper = objectMapper;
         this.eventValidationService = eventValidationService;
         this.securityEventRepository = securityEventRepository;
         this.eventEnrichmentService = eventEnrichmentService;
         this.securityEventMapper = securityEventMapper;
-        this.eventInsertRepository = eventInsertRepository;
+        this.scoredEventWriter = scoredEventWriter;
     }
 
     public IngestionResponse ingest(JsonNode input) {
@@ -130,13 +129,11 @@ public class EventIngestionService {
     }
 
     private EventIngestionResult saveNewEvent(int index, SecurityEvent event) {
-        long previousCount = securityEventRepository.countByClientIpAndTimestampBetween(event.getClientIp(), event.getTimestamp().minusSeconds(600), event.getTimestamp());
         SecurityEventEntity entity = securityEventMapper.toEntity(event);
         entity.setReceivedAt(Instant.now().truncatedTo(ChronoUnit.MICROS));
         entity.setAttackType(eventEnrichmentService.classify(event.getRule().getCategory()));
-        entity.setThreatScore(eventEnrichmentService.calculateThreatScore(event, previousCount));
         try {
-            eventInsertRepository.insert(entity);
+            scoredEventWriter.insertWithThreatScore(event, entity);
         } catch (DataIntegrityViolationException exception) {
             SecurityEventEntity stored =securityEventRepository.findById(event.getEventId()).orElse(null);
 
