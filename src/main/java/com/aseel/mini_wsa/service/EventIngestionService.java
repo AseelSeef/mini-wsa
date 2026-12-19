@@ -16,7 +16,6 @@ import com.aseel.mini_wsa.entity.SecurityEventEntity;
 import com.aseel.mini_wsa.exception.InvalidIngestionRequestException;
 import com.aseel.mini_wsa.mapper.SecurityEventMapper;
 import com.aseel.mini_wsa.model.SecurityEvent;
-import com.aseel.mini_wsa.repository.EventInsertRepository;
 import com.aseel.mini_wsa.repository.SecurityEventRepository;
 
 import tools.jackson.databind.JsonNode;

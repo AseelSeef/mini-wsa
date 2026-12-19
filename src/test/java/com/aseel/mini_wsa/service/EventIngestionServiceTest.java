@@ -18,7 +18,6 @@ import com.aseel.mini_wsa.dto.EventIngestionResult;
 import com.aseel.mini_wsa.dto.IngestionResponse;
 import com.aseel.mini_wsa.entity.SecurityEventEntity;
 import com.aseel.mini_wsa.mapper.SecurityEventMapper;
-import com.aseel.mini_wsa.repository.EventInsertRepository;
 import com.aseel.mini_wsa.repository.SecurityEventRepository;
 
 import jakarta.validation.Validator;
@@ -78,7 +77,7 @@ public class EventIngestionServiceTest {
             entity.setThreatScore(50);
             return null;
         }).when(scoredEventWriter).insertWithThreatScore(any(), any());
-        
+
         EventIngestionService eventIngestionService = new EventIngestionService(objectMapper, new EventValidationService(validator),repository,new EventEnrichmentService(),new SecurityEventMapper(), scoredEventWriter);
         IngestionResponse response = eventIngestionService.ingest(inputs);
         assertEquals(1, response.getRejected());
