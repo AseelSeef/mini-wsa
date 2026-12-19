@@ -286,7 +286,7 @@ Resolve before implementing the affected behavior:
 - Exact required/optional field constraints, including nested fields.
 - Summary time parameter requiredness and response shape when configId is omitted.
 - Transaction boundaries and storage-failure responses under partial acceptance.
-- Concurrency behavior for repeat-offender counts; a sequential batch does not serialize separate HTTP requests.
+- Concurrency behavior for repeat-offender counts; a sequential batch does not serialize separate HTTP requests. (Resolved: see section 15.)
 - Practical batch-size limits.
 
 Potential later improvements:
@@ -406,3 +406,38 @@ Tool calls run on server threads, so `@Transactional` rollback does not apply. F
 - Add authentication (API key, then OAuth 2.0).
 - Round average scores in tool results to reduce noise and tokens for models.
 - Evaluate MCP-specific metadata (titles, read-only hints) if clients start relying on it.
+
+## 15. Addendum: Per-IP lock for repeat-offender scoring
+
+This section resolves the concurrency question left open in section 12.
+
+### Problem
+
+Scoring counted earlier events from the same IP, then inserted the new event in a separate transaction. Concurrent requests from one IP could all count before any of them inserted, so they were scored against the same stale count. A test that ingested eight such events in parallel expected three repeat-offender bonuses and got none.
+
+### Approach
+
+```text
+INSERT_WITH_THREAT_SCORE(event, entity):        -- one transaction
+    pg_advisory_xact_lock(REPEAT_OFFENDER, hashtext(event.clientIp))   -- waits for the same IP
+    previousCount = count same-IP events in [timestamp - 10 minutes, timestamp]
+    entity.threatScore = calculateThreatScore(event, previousCount)
+    insert entity
+COMMIT -> lock released
+```
+
+### Decisions
+
+| Decision | Alternatives considered | Reason |
+| --- | --- | --- |
+| PostgreSQL advisory lock keyed by IP | `synchronized` / Java locks; `SERIALIZABLE` isolation; `SELECT ... FOR UPDATE` | A Java lock only works within one instance. `SERIALIZABLE` would make conflicting transactions fail and need retries. There is no existing row to lock with `FOR UPDATE` before the first event from an IP. An advisory lock serializes exactly the conflicting requests, across instances. |
+| Transaction-level lock (`pg_advisory_xact_lock`) | Session-level lock with explicit unlock | Released automatically on commit or rollback, so a failed insert cannot leave the IP locked. |
+| Two-key lock: a fixed namespace plus `hashtext(clientIp)` | One key from the IP hash alone | The namespace keeps these locks apart from any advisory locks added later. A hash collision between two IPs only makes them wait for each other; it does not affect correctness. |
+| Separate bean `ScoredEventWriter` | `@Transactional` method inside `EventIngestionService` | Spring applies `@Transactional` through a proxy. A call from within the same class bypasses it, so no transaction would be opened and the lock would be released immediately. |
+| Default `READ COMMITTED` isolation | `REPEATABLE READ` | Each statement sees data committed before it starts, so the count taken after acquiring the lock includes the event the previous lock holder committed. Under `REPEATABLE READ` the snapshot would be taken at the lock statement and miss it. |
+
+The duplicate-ID handling is unchanged: the insert is still insert-only, and a primary-key violation rolls back the transaction, releases the lock and returns the stored event.
+
+### Verification
+
+`RepeatOffenderConcurrencyTest` releases eight threads at once with a `CountDownLatch`, each ingesting an event from the same random IP with the same timestamp. It expects the sorted scores `[10, 10, 10, 10, 10, 25, 25, 25]`. Before the fix the result was `[10, 10, 10, 10, 10, 10, 10, 10]`. The test commits its events, because they are written on other threads, and deletes them afterwards. Eight threads stay below the default connection pool size of ten, since each waiting thread holds a connection.
